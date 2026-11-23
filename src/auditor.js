@@ -17,7 +17,7 @@ const MONTH_NAMES = {
 };
 
 const DOW_NAMES = {
-  SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6,
+  SUN: 1, MON: 2, TUE: 3, WED: 4, THU: 5, FRI: 6, SAT: 7,
 };
 
 const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
@@ -76,7 +76,6 @@ function parseCronAtom(token, min, max, aliasMap) {
   }
   if (!/^\d+$/.test(token)) return null;
   const num = Number.parseInt(token, 10);
-  if (max === 6 && num === 7) return 0; // Allow 7 for Sunday in day-of-week
   if (num < min || num > max) return null;
   return num;
 }
@@ -88,10 +87,6 @@ function validateCronField(field, min, max, aliasMap, kind) {
     if (!part) return false;
 
     const upper = part.toUpperCase();
-    if (upper === '?') {
-      if ((kind !== 'dom' && kind !== 'dow') || parts.length > 1) return false;
-      continue;
-    }
 
     if (
       kind === 'dom' &&
@@ -105,8 +100,8 @@ function validateCronField(field, min, max, aliasMap, kind) {
     if (
       kind === 'dow' &&
       (upper === 'L' ||
-        /^(?:[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT)L$/.test(upper) ||
-        /^(?:[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT)#[1-5]$/.test(upper))
+        /^(?:[1-7]|SUN|MON|TUE|WED|THU|FRI|SAT)L$/.test(upper) ||
+        /^(?:[1-7]|SUN|MON|TUE|WED|THU|FRI|SAT)#[1-5]$/.test(upper))
     ) {
       continue;
     }
@@ -132,9 +127,7 @@ function validateCronField(field, min, max, aliasMap, kind) {
       const start = parseCronAtom(dashSplit[0], min, max, aliasMap);
       const end = parseCronAtom(dashSplit[1], min, max, aliasMap);
       if (start === null || end === null) return false;
-      const dowEndIsSunday =
-        kind === 'dow' && (dashSplit[1] === '7' || dashSplit[1].toUpperCase() === 'SUN');
-      if (start > end && !dowEndIsSunday) return false;
+      if (start > end && kind !== 'dow') return false;
     } else {
       return false;
     }
@@ -196,14 +189,8 @@ export function validateCronExpression(expr) {
   if (!validateCronField(month, 1, 12, MONTH_NAMES, 'month')) {
     return { valid: false, reason: `Invalid month field "${month}" (expected 1-12 or JAN-DEC)` };
   }
-  if (!validateCronField(dow, 0, 6, DOW_NAMES, 'dow')) {
-    return { valid: false, reason: `Invalid day-of-week field "${dow}" (expected 0-7 or SUN-SAT)` };
-  }
-  if (dom === '?' && dow === '?') {
-    return {
-      valid: false,
-      reason: 'Day-of-month and day-of-week cannot both be "?"',
-    };
+  if (!validateCronField(dow, 1, 7, DOW_NAMES, 'dow')) {
+    return { valid: false, reason: `Invalid day-of-week field "${dow}" (expected 1-7 or SUN-SAT)` };
   }
   const domValues = expandSimpleCronValues(dom, 1, 31, null);
   const monthValues = expandSimpleCronValues(month, 1, 12, MONTH_NAMES);
@@ -697,19 +684,20 @@ function auditTriggersScope(scopeConfig, scopeLabel, addFinding, extra = {}) {
 function auditUninheritedBindings(
   envName,
   envBindingsMap,
-  topLevelBindingsMap,
+  bindingOrigins,
   referencedEnvKeys,
   addFinding
 ) {
+  const scope = envName ? `env.${envName}` : 'top-level';
   for (const key of referencedEnvKeys) {
     if (envBindingsMap.has(key)) continue;
-    const topSection = topLevelBindingsMap.get(key);
-    if (topSection && NON_INHERITABLE_BINDING_SECTIONS.has(topSection)) {
+    const origin = bindingOrigins.get(key);
+    if (origin) {
       addFinding(
         'warning',
         'ENV_MISSING_BINDING',
-        `[env.${envName}] Referenced binding "${key}" is declared at top-level (${topSection}) but is not inherited by env.${envName}; declare it explicitly under env.${envName}`,
-        { env: envName, binding: key }
+        `[${scope}] Referenced binding "${key}" is declared in ${origin} but is missing from ${scope}`,
+        { ...(envName && { env: envName }), binding: key }
       );
     }
   }
@@ -793,6 +781,18 @@ export function auditProject(projectDirInput, options = {}) {
   }
 
   const allDeclaredBindings = new Set();
+  const bindingOrigins = new Map();
+  for (const [label, scope] of [
+    ['top-level', config],
+    ...envNames.map(name => [`env.${name}`, namedEnvs[name]]),
+  ]) {
+    const declarations = auditBindingsScope(scope, label, () => {}, new Set());
+    for (const [key, section] of declarations) {
+      if (NON_INHERITABLE_BINDING_SECTIONS.has(section) && !bindingOrigins.has(key)) {
+        bindingOrigins.set(key, `${label} (${section})`);
+      }
+    }
+  }
   let sourceFiles;
   let usage;
   let totalSourceBytes = 0;
@@ -826,16 +826,11 @@ export function auditProject(projectDirInput, options = {}) {
     usage = scanSourceUsage(sourceFiles);
     auditCompatibilityScope(effective, scopeLabel, usage.nodeBuiltins, addFinding, envExtra);
 
-    // Collect top-level binding map silently so we can detect uninherited non-inheritable bindings
-    const topLevelBindings = auditBindingsScope(config, 'top-level', () => {}, new Set());
     const envBindings = auditBindingsScope(effective, scopeLabel, addFinding, allDeclaredBindings, envExtra);
-    for (const key of topLevelBindings.keys()) {
-      allDeclaredBindings.add(key);
-    }
     auditUninheritedBindings(
       targetEnv,
       envBindings,
-      topLevelBindings,
+      bindingOrigins,
       usage.referencedEnvKeys,
       addFinding
     );
@@ -865,7 +860,8 @@ export function auditProject(projectDirInput, options = {}) {
     auditCompatibilityScope(config, 'top-level', usage.nodeBuiltins, addFinding);
 
     // 3. Top-level bindings and triggers
-    const topLevelBindings = auditBindingsScope(config, 'top-level', addFinding, allDeclaredBindings);
+    const rootBindings = auditBindingsScope(config, 'top-level', addFinding, allDeclaredBindings);
+    auditUninheritedBindings(null, rootBindings, bindingOrigins, usage.referencedEnvKeys, addFinding);
     auditTriggersScope(config, 'top-level', addFinding);
 
     // 4. Named environments (inherited vs non-inherited fields, env-specific bindings, and env triggers)
@@ -906,7 +902,7 @@ export function auditProject(projectDirInput, options = {}) {
       auditUninheritedBindings(
         envName,
         envBindings,
-        topLevelBindings,
+        bindingOrigins,
         envUsage.referencedEnvKeys,
         addFinding
       );
@@ -970,7 +966,7 @@ export function auditProject(projectDirInput, options = {}) {
     : [];
 
   const referencedSecretKeys = usage.referencedEnvKeys.filter(
-    (key) => !allDeclaredBindings.has(key)
+    (key) => !allDeclaredBindings.has(key) && !bindingOrigins.has(key)
   );
 
   const expectedSecretKeys = [...new Set([...exampleKeys, ...referencedSecretKeys])].sort();

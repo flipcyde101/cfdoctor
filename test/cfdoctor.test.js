@@ -367,12 +367,14 @@ test('validates Cloudflare cron expressions conservatively and respects env trig
     '*/10 * * * *',
     '0 6 * * MON-FRI',
     '0 12 * * FRI-SUN',
+    '0 12 * * 7L',
+    '0 12 * * 7#1',
     '59 23 LW * *',
     '0 0 L * *',
-    '0 12 ? * 2#1',
-    '0 12 ? * MON#1',
-    '0 12 ? * 6L',
-    '0 12 ? * FRIL',
+    '0 12 * * 2#1',
+    '0 12 * * MON#1',
+    '0 12 * * 6L',
+    '0 12 * * FRIL',
     '0 0 29 2 *',
     '0 0 15W * *',
   ]) {
@@ -389,10 +391,14 @@ test('validates Cloudflare cron expressions conservatively and respects env trig
     '0 ? * * *',
     '0 0 1 ? *',
     'L * * * *',
-    '0 12 ? * ?',
+    '0 12 * * ?',
+    '0 12 ? * MON#1',
+    '0 12 * * 0',
+    '0 12 * * 0L',
+    '0 12 * * 0#1',
     '0 0 31 2 *',
     '0 0 31 4 *',
-    '0 12 ? * MON#6',
+    '0 12 * * MON#6',
     '0 12 ?,1 * *',
   ]) {
     assert.equal(validateCronExpression(invalidExpr).valid, false, `Expected invalid cron: ${invalidExpr}`);
@@ -412,7 +418,7 @@ test('validates Cloudflare cron expressions conservatively and respects env trig
       "env": {
         "staging": {
           "triggers": {
-            "crons": ["0 12 ? * MON#1"]
+            "crons": ["0 12 * * MON#1"]
           }
         }
       }
@@ -510,4 +516,22 @@ test('repository contains zero U+2014 em dashes across all tracked project files
 
   walk(REPO_ROOT);
   assert.ok(checked.length >= 8);
+});
+
+test('a production-only KV binding is missing in staging in both audit modes', (t) => {
+  const dir = makeTempProject(t);
+  writeProjectFiles(dir, {
+    'wrangler.json': JSON.stringify({
+      name: 'siblings', main: 'index.js', compatibility_date: '2025-01-01',
+      env: { staging: {}, production: { kv_namespaces: [{ binding: 'CACHE', id: 'abc123' }] } },
+    }),
+    'index.js': 'export default { fetch(req, env) { return env.CACHE.get("key"); } };',
+  });
+  for (const options of [{}, { env: 'staging' }, { env: 'production' }]) {
+    const findings = auditProject(dir, options).findings;
+    const missing = findings.filter(f => f.code === 'ENV_MISSING_BINDING' && f.binding === 'CACHE');
+    assert.ok(!findings.some(f => f.missingKeys?.includes('CACHE')), 'KV must not be reported as a local secret');
+    const expectedScopes = { staging: ['staging'], production: [] };
+    assert.deepEqual(missing.map(f => f.env ?? 'top-level'), expectedScopes[options.env] ?? ['top-level', 'staging']);
+  }
 });

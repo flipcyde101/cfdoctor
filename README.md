@@ -36,3 +36,5 @@ node .\bin\cfdoctor.js check .\my-worker --strict
 ## License
 
 MIT
+
+Cloudflare numbers weekdays from 1 (Sunday) to 7 (Saturday). Use `*` for an unrestricted day field. The [Workers cron grammar](https://developers.cloudflare.com/workers/configuration/cron-triggers/#supported-cron-expressions) omits `?`, and [Cloudflare?s Saffron parser](https://github.com/cloudflare/saffron/blob/main/saffron/src/parse.rs) uses `*` for that wildcard. [Wrangler environments](https://developers.cloudflare.com/workers/wrangler/environments/) deploy as separate Workers. A KV binding declared only in production must also be declared in staging if staging uses it.
