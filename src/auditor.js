@@ -20,6 +20,32 @@ const DOW_NAMES = {
   SUN: 0, MON: 1, TUE: 2, WED: 3, THU: 4, FRI: 5, SAT: 6,
 };
 
+const MAX_DAYS_PER_MONTH = [0, 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+const INHERITABLE_KEYS = [
+  'main',
+  'pages_build_output_dir',
+  'assets',
+  'compatibility_date',
+  'compatibility_flags',
+  'triggers',
+];
+
+const NON_INHERITABLE_BINDING_SECTIONS = new Set([
+  'kv_namespaces',
+  'd1_databases',
+  'r2_buckets',
+  'queues',
+  'durable_objects',
+  'services',
+  'ai',
+  'vars',
+]);
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
 function isPlaceholderValue(value) {
   if (typeof value !== 'string') return true;
   const trimmed = value.trim();
@@ -61,10 +87,27 @@ function validateCronField(field, min, max, aliasMap, kind) {
   for (const part of parts) {
     if (!part) return false;
 
-    if (kind === 'dom' && (part === '?' || part === 'L' || part === 'LW' || /^([1-9]|[12]\d|3[01])W$/.test(part))) {
+    const upper = part.toUpperCase();
+    if (upper === '?') {
+      if ((kind !== 'dom' && kind !== 'dow') || parts.length > 1) return false;
       continue;
     }
-    if (kind === 'dow' && (part === '?' || part === 'L' || /^[0-7]L$/.test(part) || /^[0-7]#[1-5]$/.test(part))) {
+
+    if (
+      kind === 'dom' &&
+      (upper === 'L' ||
+        upper === 'LW' ||
+        /^L-(?:[1-9]|[12]\d|30)$/.test(upper) ||
+        /^([1-9]|[12]\d|3[01])W$/.test(upper))
+    ) {
+      continue;
+    }
+    if (
+      kind === 'dow' &&
+      (upper === 'L' ||
+        /^(?:[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT)L$/.test(upper) ||
+        /^(?:[0-7]|SUN|MON|TUE|WED|THU|FRI|SAT)#[1-5]$/.test(upper))
+    ) {
       continue;
     }
 
@@ -83,21 +126,50 @@ function validateCronField(field, min, max, aliasMap, kind) {
 
     const dashSplit = base.split('-');
     if (dashSplit.length === 1) {
-      if (slashSplit.length === 2) {
-        // e.g. 5/15 is valid in standard cron if atom is in range
-      }
       const v = parseCronAtom(dashSplit[0], min, max, aliasMap);
       if (v === null) return false;
     } else if (dashSplit.length === 2) {
       const start = parseCronAtom(dashSplit[0], min, max, aliasMap);
       const end = parseCronAtom(dashSplit[1], min, max, aliasMap);
       if (start === null || end === null) return false;
-      if (start > end && !(kind === 'dow' && dashSplit[1] === '7')) return false;
+      const dowEndIsSunday =
+        kind === 'dow' && (dashSplit[1] === '7' || dashSplit[1].toUpperCase() === 'SUN');
+      if (start > end && !dowEndIsSunday) return false;
     } else {
       return false;
     }
   }
   return true;
+}
+
+function expandSimpleCronValues(field, min, max, aliasMap) {
+  const values = new Set();
+  const parts = field.split(',');
+  for (const part of parts) {
+    if (part.includes('*') || part.includes('?') || /[LW#]/i.test(part)) {
+      return null;
+    }
+    const [base, stepStr] = part.split('/');
+    const step = stepStr ? Number.parseInt(stepStr, 10) : 1;
+    const dashSplit = base.split('-');
+    if (dashSplit.length === 1) {
+      const start = parseCronAtom(dashSplit[0], min, max, aliasMap);
+      if (start === null) return null;
+      if (stepStr) {
+        for (let v = start; v <= max; v += step) values.add(v);
+      } else {
+        values.add(start);
+      }
+    } else if (dashSplit.length === 2) {
+      const start = parseCronAtom(dashSplit[0], min, max, aliasMap);
+      const end = parseCronAtom(dashSplit[1], min, max, aliasMap);
+      if (start === null || end === null || start > end) return null;
+      for (let v = start; v <= end; v += step) values.add(v);
+    } else {
+      return null;
+    }
+  }
+  return values.size > 0 ? [...values] : null;
 }
 
 export function validateCronExpression(expr) {
@@ -126,6 +198,24 @@ export function validateCronExpression(expr) {
   }
   if (!validateCronField(dow, 0, 6, DOW_NAMES, 'dow')) {
     return { valid: false, reason: `Invalid day-of-week field "${dow}" (expected 0-7 or SUN-SAT)` };
+  }
+  if (dom === '?' && dow === '?') {
+    return {
+      valid: false,
+      reason: 'Day-of-month and day-of-week cannot both be "?"',
+    };
+  }
+  const domValues = expandSimpleCronValues(dom, 1, 31, null);
+  const monthValues = expandSimpleCronValues(month, 1, 12, MONTH_NAMES);
+  if (domValues && monthValues) {
+    const minDom = Math.min(...domValues);
+    const maxMonthDays = Math.max(...monthValues.map((m) => MAX_DAYS_PER_MONTH[m]));
+    if (minDom > maxMonthDays) {
+      return {
+        valid: false,
+        reason: `Impossible calendar date: day-of-month "${dom}" does not exist in month "${month}"`,
+      };
+    }
   }
   return { valid: true };
 }
@@ -285,7 +375,17 @@ export function isIgnoredByGitignoreContent(gitignoreContent, candidateRelPath, 
   return ignored;
 }
 
-function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBindingNames) {
+function resolveEffectiveEnvConfig(rootConfig, envCfg) {
+  const effective = { ...envCfg };
+  for (const key of INHERITABLE_KEYS) {
+    if (effective[key] === undefined && rootConfig[key] !== undefined) {
+      effective[key] = rootConfig[key];
+    }
+  }
+  return effective;
+}
+
+function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBindingNames, extra = {}) {
   const seen = new Map();
 
   function recordBinding(bindingName, section, scopePrefix) {
@@ -293,7 +393,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
       addFinding(
         'error',
         'INVALID_BINDING',
-        `${scopePrefix}${section} contains an entry with missing or empty binding name`
+        `${scopePrefix}${section} contains an entry with missing or empty binding name`,
+        extra
       );
       return;
     }
@@ -304,7 +405,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
       addFinding(
         'error',
         'DUPLICATE_BINDING',
-        `${scopePrefix}Duplicate binding name "${clean}" found in ${section} (already declared in ${prevSection})`
+        `${scopePrefix}Duplicate binding name "${clean}" found in ${section} (already declared in ${prevSection})`,
+        extra
       );
     } else {
       seen.set(clean, section);
@@ -321,14 +423,16 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
         addFinding(
           'error',
           'PLACEHOLDER_BINDING_ID',
-          `${prefix}kv_namespaces binding "${item.binding || '<unnamed>'}" has empty or placeholder id`
+          `${prefix}kv_namespaces binding "${item.binding || '<unnamed>'}" has empty or placeholder id`,
+          extra
         );
       }
       if (item.preview_id !== undefined && isPlaceholderValue(item.preview_id)) {
         addFinding(
           'error',
           'PLACEHOLDER_BINDING_ID',
-          `${prefix}kv_namespaces binding "${item.binding || '<unnamed>'}" has empty or placeholder preview_id`
+          `${prefix}kv_namespaces binding "${item.binding || '<unnamed>'}" has empty or placeholder preview_id`,
+          extra
         );
       }
     }
@@ -342,7 +446,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
         addFinding(
           'error',
           'PLACEHOLDER_BINDING_ID',
-          `${prefix}d1_databases binding "${item.binding || '<unnamed>'}" has empty or placeholder database_id`
+          `${prefix}d1_databases binding "${item.binding || '<unnamed>'}" has empty or placeholder database_id`,
+          extra
         );
       }
     }
@@ -356,7 +461,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
         addFinding(
           'error',
           'PLACEHOLDER_BINDING_ID',
-          `${prefix}r2_buckets binding "${item.binding || '<unnamed>'}" has empty or placeholder bucket_name`
+          `${prefix}r2_buckets binding "${item.binding || '<unnamed>'}" has empty or placeholder bucket_name`,
+          extra
         );
       }
     }
@@ -374,7 +480,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
       addFinding(
         'error',
         'PLACEHOLDER_BINDING_ID',
-        `${prefix}queues binding "${item.binding || '<unnamed>'}" has empty or placeholder queue name`
+        `${prefix}queues binding "${item.binding || '<unnamed>'}" has empty or placeholder queue name`,
+        extra
       );
     }
   }
@@ -392,7 +499,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
       addFinding(
         'error',
         'PLACEHOLDER_BINDING_ID',
-        `${prefix}durable_objects binding "${bName || '<unnamed>'}" has empty or placeholder class_name`
+        `${prefix}durable_objects binding "${bName || '<unnamed>'}" has empty or placeholder class_name`,
+        extra
       );
     }
   }
@@ -405,7 +513,8 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
         addFinding(
           'error',
           'PLACEHOLDER_BINDING_ID',
-          `${prefix}services binding "${item.binding || '<unnamed>'}" has empty or placeholder service target`
+          `${prefix}services binding "${item.binding || '<unnamed>'}" has empty or placeholder service target`,
+          extra
         );
       }
     }
@@ -424,11 +533,193 @@ function auditBindingsScope(scopeConfig, scopeLabel, addFinding, allDeclaredBind
       recordBinding(varKey, 'vars', prefix);
     }
   }
+
+  return seen;
+}
+
+function auditEntrypointScope(scopeConfig, projectDir, scopeLabel, addFinding, extra = {}) {
+  const prefix = scopeLabel === 'top-level' ? '' : `[${scopeLabel}] `;
+  const mainRel = typeof scopeConfig.main === 'string' ? scopeConfig.main.trim() : '';
+  const pagesOutRel =
+    typeof scopeConfig.pages_build_output_dir === 'string'
+      ? scopeConfig.pages_build_output_dir.trim()
+      : '';
+  const assetsDirRel =
+    typeof scopeConfig.assets === 'string'
+      ? scopeConfig.assets.trim()
+      : typeof scopeConfig.assets?.directory === 'string'
+        ? scopeConfig.assets.directory.trim()
+        : '';
+
+  let resolvedMain = null;
+  if (!mainRel && !pagesOutRel && !assetsDirRel) {
+    addFinding(
+      'error',
+      'ENTRYPOINT_MISSING',
+      `${prefix}Configuration must specify "main", "pages_build_output_dir", or "assets.directory"`,
+      extra
+    );
+  } else {
+    if (mainRel) {
+      resolvedMain = path.resolve(projectDir, mainRel);
+      if (!fs.existsSync(resolvedMain) || !fs.statSync(resolvedMain).isFile()) {
+        addFinding(
+          'error',
+          'ENTRYPOINT_NOT_FOUND',
+          `${prefix}Worker entrypoint "${mainRel}" does not exist`,
+          extra
+        );
+      } else if (fs.statSync(resolvedMain).size === 0) {
+        addFinding(
+          'error',
+          'ENTRYPOINT_EMPTY',
+          `${prefix}Worker entrypoint "${mainRel}" is empty (0 bytes)`,
+          extra
+        );
+      }
+    }
+    if (assetsDirRel) {
+      const resolvedAssets = path.resolve(projectDir, assetsDirRel);
+      if (!fs.existsSync(resolvedAssets) || !fs.statSync(resolvedAssets).isDirectory()) {
+        addFinding(
+          'error',
+          'ASSETS_DIR_NOT_FOUND',
+          `${prefix}Assets directory "${assetsDirRel}" does not exist`,
+          extra
+        );
+      }
+    }
+    if (pagesOutRel && !mainRel) {
+      const resolvedPages = path.resolve(projectDir, pagesOutRel);
+      if (!fs.existsSync(resolvedPages) || !fs.statSync(resolvedPages).isDirectory()) {
+        addFinding(
+          'warning',
+          'PAGES_OUTPUT_DIR_MISSING',
+          `${prefix}Pages build output directory "${pagesOutRel}" does not exist yet`,
+          extra
+        );
+      }
+    }
+  }
+
+  return resolvedMain;
+}
+
+function auditCompatibilityScope(scopeConfig, scopeLabel, nodeBuiltins, addFinding, extra = {}) {
+  const prefix = scopeLabel === 'top-level' ? '' : `[${scopeLabel}] `;
+  const compatDate = scopeConfig.compatibility_date;
+  const compatFlags = Array.isArray(scopeConfig.compatibility_flags)
+    ? scopeConfig.compatibility_flags
+    : [];
+  const hasNodeCompat =
+    compatFlags.includes('nodejs_compat') || compatFlags.includes('nodejs_compat_v2');
+
+  if (!compatDate) {
+    addFinding(
+      'error',
+      'COMPATIBILITY_DATE_MISSING',
+      `${prefix}Missing required "compatibility_date" field`,
+      extra
+    );
+  } else if (!isValidIsoDate(compatDate)) {
+    addFinding(
+      'error',
+      'COMPATIBILITY_DATE_INVALID',
+      `${prefix}Invalid "compatibility_date" value "${compatDate}" (expected YYYY-MM-DD)`,
+      extra
+    );
+  } else if (compatDate < NODE_COMPAT_BASELINE) {
+    if (nodeBuiltins.length > 0 && !hasNodeCompat) {
+      addFinding(
+        'warning',
+        'COMPATIBILITY_DATE_STALE',
+        `${prefix}compatibility_date "${compatDate}" is older than ${NODE_COMPAT_BASELINE} while node:* imports (${nodeBuiltins.join(', ')}) are present without "nodejs_compat"`,
+        extra
+      );
+    } else if (nodeBuiltins.length > 0) {
+      addFinding(
+        'warning',
+        'COMPATIBILITY_DATE_STALE',
+        `${prefix}compatibility_date "${compatDate}" is older than ${NODE_COMPAT_BASELINE}; update to >= ${NODE_COMPAT_BASELINE} for full nodejs_compat v2 runtime support`,
+        extra
+      );
+    } else {
+      addFinding(
+        'warning',
+        'COMPATIBILITY_DATE_STALE',
+        `${prefix}compatibility_date "${compatDate}" is older than recommended baseline ${NODE_COMPAT_BASELINE}`,
+        extra
+      );
+    }
+  }
+
+  if (nodeBuiltins.length > 0 && !hasNodeCompat) {
+    addFinding(
+      'error',
+      'NODEJS_COMPAT_MISSING',
+      `${prefix}Source imports built-in Node modules (${nodeBuiltins.join(', ')}) without "nodejs_compat" in compatibility_flags`,
+      extra
+    );
+  }
+}
+
+function auditTriggersScope(scopeConfig, scopeLabel, addFinding, extra = {}) {
+  if (scopeConfig.triggers === undefined) return;
+  const prefix = scopeLabel === 'top-level' ? '' : `[${scopeLabel}] `;
+  if (!isPlainObject(scopeConfig.triggers)) {
+    addFinding('error', 'CRON_INVALID', `${prefix}"triggers" must be an object`, extra);
+    return;
+  }
+  const crons = scopeConfig.triggers.crons;
+  if (crons === undefined) return;
+  if (!Array.isArray(crons)) {
+    addFinding(
+      'error',
+      'CRON_INVALID',
+      `${prefix}"triggers.crons" must be an array of 5-field cron strings`,
+      extra
+    );
+    return;
+  }
+  for (const cronExpr of crons) {
+    const check = validateCronExpression(cronExpr);
+    if (!check.valid) {
+      addFinding(
+        'error',
+        'CRON_INVALID',
+        `${prefix}Invalid cron trigger "${String(cronExpr)}": ${check.reason}`,
+        extra
+      );
+    }
+  }
+}
+
+function auditUninheritedBindings(
+  envName,
+  envBindingsMap,
+  topLevelBindingsMap,
+  referencedEnvKeys,
+  addFinding
+) {
+  for (const key of referencedEnvKeys) {
+    if (envBindingsMap.has(key)) continue;
+    const topSection = topLevelBindingsMap.get(key);
+    if (topSection && NON_INHERITABLE_BINDING_SECTIONS.has(topSection)) {
+      addFinding(
+        'warning',
+        'ENV_MISSING_BINDING',
+        `[env.${envName}] Referenced binding "${key}" is declared at top-level (${topSection}) but is not inherited by env.${envName}; declare it explicitly under env.${envName}`,
+        { env: envName, binding: key }
+      );
+    }
+  }
 }
 
 export function auditProject(projectDirInput, options = {}) {
   const projectDir = path.resolve(projectDirInput || '.');
   const strict = Boolean(options.strict);
+  const targetEnv =
+    typeof options.env === 'string' && options.env.trim() ? options.env.trim() : null;
   const findings = [];
 
   function addFinding(severity, code, message, extra = {}) {
@@ -437,7 +728,7 @@ export function auditProject(projectDirInput, options = {}) {
 
   if (!fs.existsSync(projectDir) || !fs.statSync(projectDir).isDirectory()) {
     addFinding('error', 'PROJECT_DIR_NOT_FOUND', `Project directory does not exist: ${projectDir}`);
-    return buildResult(projectDir, null, findings, strict);
+    return buildResult(projectDir, null, findings, strict, {}, targetEnv);
   }
 
   let configPath = null;
@@ -445,7 +736,7 @@ export function auditProject(projectDirInput, options = {}) {
     const resolved = path.resolve(projectDir, options.config);
     if (!fs.existsSync(resolved)) {
       addFinding('error', 'CONFIG_MISSING', `Specified config file does not exist: ${resolved}`);
-      return buildResult(projectDir, null, findings, strict);
+      return buildResult(projectDir, null, findings, strict, {}, targetEnv);
     }
     configPath = resolved;
   } else {
@@ -456,7 +747,7 @@ export function auditProject(projectDirInput, options = {}) {
         'CONFIG_MISSING',
         `No Wrangler configuration found in ${projectDir} (checked ${CONFIG_CANDIDATES.join(', ')})`
       );
-      return buildResult(projectDir, null, findings, strict);
+      return buildResult(projectDir, null, findings, strict, {}, targetEnv);
     }
     if (found.length > 1) {
       addFinding(
@@ -483,151 +774,156 @@ export function auditProject(projectDirInput, options = {}) {
       'CONFIG_PARSE_ERROR',
       `Failed to parse ${path.basename(configPath)}: ${err.message}`
     );
-    return buildResult(projectDir, configPath, findings, strict);
+    return buildResult(projectDir, configPath, findings, strict, {}, targetEnv);
   }
 
-  // 1. Entrypoint / Pages output / Assets directory + source size check
-  const mainRel = typeof config.main === 'string' ? config.main.trim() : '';
-  const pagesOutRel =
-    typeof config.pages_build_output_dir === 'string' ? config.pages_build_output_dir.trim() : '';
-  const assetsDirRel =
-    typeof config.assets === 'string'
-      ? config.assets.trim()
-      : typeof config.assets?.directory === 'string'
-        ? config.assets.directory.trim()
-        : '';
+  const namedEnvs = isPlainObject(config.env) ? config.env : {};
+  const envNames = Object.keys(namedEnvs).filter((name) => isPlainObject(namedEnvs[name]));
 
-  let resolvedMain = null;
-  if (!mainRel && !pagesOutRel && !assetsDirRel) {
-    addFinding(
-      'error',
-      'ENTRYPOINT_MISSING',
-      'Configuration must specify "main", "pages_build_output_dir", or "assets.directory"'
-    );
-  } else {
-    if (mainRel) {
-      resolvedMain = path.resolve(projectDir, mainRel);
-      if (!fs.existsSync(resolvedMain) || !fs.statSync(resolvedMain).isFile()) {
-        addFinding('error', 'ENTRYPOINT_NOT_FOUND', `Worker entrypoint "${mainRel}" does not exist`);
-      } else if (fs.statSync(resolvedMain).size === 0) {
-        addFinding('error', 'ENTRYPOINT_EMPTY', `Worker entrypoint "${mainRel}" is empty (0 bytes)`);
-      }
-    }
-    if (assetsDirRel) {
-      const resolvedAssets = path.resolve(projectDir, assetsDirRel);
-      if (!fs.existsSync(resolvedAssets) || !fs.statSync(resolvedAssets).isDirectory()) {
-        addFinding('error', 'ASSETS_DIR_NOT_FOUND', `Assets directory "${assetsDirRel}" does not exist`);
-      }
-    }
-    if (pagesOutRel && !mainRel) {
-      const resolvedPages = path.resolve(projectDir, pagesOutRel);
-      if (!fs.existsSync(resolvedPages) || !fs.statSync(resolvedPages).isDirectory()) {
-        addFinding(
-          'warning',
-          'PAGES_OUTPUT_DIR_MISSING',
-          `Pages build output directory "${pagesOutRel}" does not exist yet`
-        );
-      }
-    }
-  }
-
-  const sourceFiles = collectSourceFiles(projectDir, resolvedMain);
-  let totalSourceBytes = 0;
-  for (const sz of sourceFiles.values()) totalSourceBytes += sz;
-
-  if (totalSourceBytes > SIZE_ERROR_BYTES) {
-    addFinding(
-      'error',
-      'BUNDLE_SIZE_EXCEEDED',
-      `Source/bundle size (${formatBytes(totalSourceBytes)}) exceeds 10 MiB Workers limit`
-    );
-  } else if (totalSourceBytes > SIZE_WARN_BYTES) {
-    addFinding(
-      'warning',
-      'BUNDLE_SIZE_LARGE',
-      `Source/bundle size (${formatBytes(totalSourceBytes)}) exceeds 3 MiB Workers Free plan limit`
-    );
-  }
-
-  // 2. compatibility_date + node:* imports vs nodejs_compat
-  const usage = scanSourceUsage(sourceFiles);
-  const compatDate = config.compatibility_date;
-  const compatFlags = Array.isArray(config.compatibility_flags) ? config.compatibility_flags : [];
-  const hasNodeCompat =
-    compatFlags.includes('nodejs_compat') || compatFlags.includes('nodejs_compat_v2');
-
-  if (!compatDate) {
-    addFinding('error', 'COMPATIBILITY_DATE_MISSING', 'Missing required "compatibility_date" field');
-  } else if (!isValidIsoDate(compatDate)) {
-    addFinding(
-      'error',
-      'COMPATIBILITY_DATE_INVALID',
-      `Invalid "compatibility_date" value "${compatDate}" (expected YYYY-MM-DD)`
-    );
-  } else if (compatDate < NODE_COMPAT_BASELINE) {
-    if (usage.nodeBuiltins.length > 0 && !hasNodeCompat) {
+  if (targetEnv) {
+    if (!Object.prototype.hasOwnProperty.call(namedEnvs, targetEnv) || !isPlainObject(namedEnvs[targetEnv])) {
       addFinding(
-        'warning',
-        'COMPATIBILITY_DATE_STALE',
-        `compatibility_date "${compatDate}" is older than ${NODE_COMPAT_BASELINE} while node:* imports (${usage.nodeBuiltins.join(', ')}) are present without "nodejs_compat"`
+        'error',
+        'ENV_NOT_FOUND',
+        `Environment "${targetEnv}" is not defined in ${path.basename(configPath)}`,
+        { env: targetEnv }
       );
-    } else if (usage.nodeBuiltins.length > 0) {
-      addFinding(
-        'warning',
-        'COMPATIBILITY_DATE_STALE',
-        `compatibility_date "${compatDate}" is older than ${NODE_COMPAT_BASELINE}; update to >= ${NODE_COMPAT_BASELINE} for full nodejs_compat v2 runtime support`
-      );
-    } else {
-      addFinding(
-        'warning',
-        'COMPATIBILITY_DATE_STALE',
-        `compatibility_date "${compatDate}" is older than recommended baseline ${NODE_COMPAT_BASELINE}`
-      );
+      return buildResult(projectDir, configPath, findings, strict, { environments: envNames }, targetEnv);
     }
   }
 
-  if (usage.nodeBuiltins.length > 0 && !hasNodeCompat) {
-    addFinding(
-      'error',
-      'NODEJS_COMPAT_MISSING',
-      `Source imports built-in Node modules (${usage.nodeBuiltins.join(', ')}) without "nodejs_compat" in compatibility_flags`
-    );
-  }
-
-  // 3. Duplicate bindings and placeholder IDs (top-level and per env.<name>)
   const allDeclaredBindings = new Set();
-  auditBindingsScope(config, 'top-level', addFinding, allDeclaredBindings);
-  if (config.env && typeof config.env === 'object' && !Array.isArray(config.env)) {
-    for (const [envName, envCfg] of Object.entries(config.env)) {
-      if (envCfg && typeof envCfg === 'object' && !Array.isArray(envCfg)) {
-        auditBindingsScope(envCfg, `env.${envName}`, addFinding, allDeclaredBindings);
-      }
-    }
-  }
+  let sourceFiles;
+  let usage;
+  let totalSourceBytes = 0;
 
-  // 4. Cron trigger 5-field syntax validation
-  if (config.triggers !== undefined) {
-    const crons = config.triggers?.crons;
-    if (crons !== undefined) {
-      if (!Array.isArray(crons)) {
-        addFinding('error', 'CRON_INVALID', '"triggers.crons" must be an array of 5-field cron strings');
-      } else {
-        for (const cronExpr of crons) {
-          const check = validateCronExpression(cronExpr);
-          if (!check.valid) {
-            addFinding(
-              'error',
-              'CRON_INVALID',
-              `Invalid cron trigger "${String(cronExpr)}": ${check.reason}`
-            );
-          }
+  if (targetEnv) {
+    const envCfg = namedEnvs[targetEnv];
+    const effective = resolveEffectiveEnvConfig(config, envCfg);
+    const scopeLabel = `env.${targetEnv}`;
+    const envExtra = { env: targetEnv };
+
+    const resolvedMain = auditEntrypointScope(effective, projectDir, scopeLabel, addFinding, envExtra);
+    sourceFiles = collectSourceFiles(projectDir, resolvedMain);
+    for (const sz of sourceFiles.values()) totalSourceBytes += sz;
+
+    if (totalSourceBytes > SIZE_ERROR_BYTES) {
+      addFinding(
+        'error',
+        'BUNDLE_SIZE_EXCEEDED',
+        `[${scopeLabel}] Source/bundle size (${formatBytes(totalSourceBytes)}) exceeds 10 MiB Workers limit`,
+        envExtra
+      );
+    } else if (totalSourceBytes > SIZE_WARN_BYTES) {
+      addFinding(
+        'warning',
+        'BUNDLE_SIZE_LARGE',
+        `[${scopeLabel}] Source/bundle size (${formatBytes(totalSourceBytes)}) exceeds 3 MiB Workers Free plan limit`,
+        envExtra
+      );
+    }
+
+    usage = scanSourceUsage(sourceFiles);
+    auditCompatibilityScope(effective, scopeLabel, usage.nodeBuiltins, addFinding, envExtra);
+
+    // Collect top-level binding map silently so we can detect uninherited non-inheritable bindings
+    const topLevelBindings = auditBindingsScope(config, 'top-level', () => {}, new Set());
+    const envBindings = auditBindingsScope(effective, scopeLabel, addFinding, allDeclaredBindings, envExtra);
+    for (const key of topLevelBindings.keys()) {
+      allDeclaredBindings.add(key);
+    }
+    auditUninheritedBindings(
+      targetEnv,
+      envBindings,
+      topLevelBindings,
+      usage.referencedEnvKeys,
+      addFinding
+    );
+    auditTriggersScope(effective, scopeLabel, addFinding, envExtra);
+  } else {
+    // 1. Top-level entrypoint / Pages output / Assets directory + source size check
+    const resolvedMain = auditEntrypointScope(config, projectDir, 'top-level', addFinding);
+    sourceFiles = collectSourceFiles(projectDir, resolvedMain);
+    for (const sz of sourceFiles.values()) totalSourceBytes += sz;
+
+    if (totalSourceBytes > SIZE_ERROR_BYTES) {
+      addFinding(
+        'error',
+        'BUNDLE_SIZE_EXCEEDED',
+        `Source/bundle size (${formatBytes(totalSourceBytes)}) exceeds 10 MiB Workers limit`
+      );
+    } else if (totalSourceBytes > SIZE_WARN_BYTES) {
+      addFinding(
+        'warning',
+        'BUNDLE_SIZE_LARGE',
+        `Source/bundle size (${formatBytes(totalSourceBytes)}) exceeds 3 MiB Workers Free plan limit`
+      );
+    }
+
+    // 2. Top-level compatibility_date + node:* imports vs nodejs_compat
+    usage = scanSourceUsage(sourceFiles);
+    auditCompatibilityScope(config, 'top-level', usage.nodeBuiltins, addFinding);
+
+    // 3. Top-level bindings and triggers
+    const topLevelBindings = auditBindingsScope(config, 'top-level', addFinding, allDeclaredBindings);
+    auditTriggersScope(config, 'top-level', addFinding);
+
+    // 4. Named environments (inherited vs non-inherited fields, env-specific bindings, and env triggers)
+    for (const envName of envNames) {
+      const envCfg = namedEnvs[envName];
+      const effective = resolveEffectiveEnvConfig(config, envCfg);
+      const scopeLabel = `env.${envName}`;
+      const envExtra = { env: envName };
+
+      let envUsage = usage;
+      const overridesEntrypoint =
+        envCfg.main !== undefined ||
+        envCfg.assets !== undefined ||
+        envCfg.pages_build_output_dir !== undefined;
+      if (overridesEntrypoint) {
+        const envMain = auditEntrypointScope(effective, projectDir, scopeLabel, addFinding, envExtra);
+        if (envCfg.main !== undefined) {
+          const envSources = collectSourceFiles(projectDir, envMain);
+          envUsage = scanSourceUsage(envSources);
         }
+      }
+
+      const overridesCompat =
+        envCfg.compatibility_date !== undefined ||
+        envCfg.compatibility_flags !== undefined ||
+        envCfg.main !== undefined;
+      if (overridesCompat) {
+        auditCompatibilityScope(effective, scopeLabel, envUsage.nodeBuiltins, addFinding, envExtra);
+      }
+
+      const envBindings = auditBindingsScope(
+        effective,
+        scopeLabel,
+        addFinding,
+        allDeclaredBindings,
+        envExtra
+      );
+      auditUninheritedBindings(
+        envName,
+        envBindings,
+        topLevelBindings,
+        envUsage.referencedEnvKeys,
+        addFinding
+      );
+
+      if (envCfg.triggers !== undefined) {
+        auditTriggersScope(effective, scopeLabel, addFinding, envExtra);
       }
     }
   }
 
   // 5. Secret hygiene & .gitignore validation (never include secret values!)
-  const devVarsPath = path.join(projectDir, '.dev.vars');
+  const envDevVarsPath = targetEnv ? path.join(projectDir, `.dev.vars.${targetEnv}`) : null;
+  const defaultDevVarsPath = path.join(projectDir, '.dev.vars');
+  const devVarsPath =
+    envDevVarsPath && fs.existsSync(envDevVarsPath) && fs.statSync(envDevVarsPath).isFile()
+      ? envDevVarsPath
+      : defaultDevVarsPath;
   const devVarsExamplePath = path.join(projectDir, '.dev.vars.example');
   const gitignorePath = path.join(projectDir, '.gitignore');
 
@@ -637,7 +933,9 @@ export function auditProject(projectDirInput, options = {}) {
   const hasGitignore = fs.existsSync(gitignorePath) && fs.statSync(gitignorePath).isFile();
 
   const gitignoreContent = hasGitignore ? fs.readFileSync(gitignorePath, 'utf8') : '';
-  const ignoresDevVars = hasGitignore && isIgnoredByGitignoreContent(gitignoreContent, '.dev.vars', false);
+  const devVarsRelName = path.basename(devVarsPath);
+  const ignoresDevVars =
+    hasGitignore && isIgnoredByGitignoreContent(gitignoreContent, devVarsRelName, false);
   const ignoresWrangler = hasGitignore && isIgnoredByGitignoreContent(gitignoreContent, '.wrangler', true);
 
   if (!ignoresDevVars) {
@@ -645,13 +943,13 @@ export function auditProject(projectDirInput, options = {}) {
       addFinding(
         'error',
         'UNIGNORED_DEV_VARS',
-        '.dev.vars exists on disk but is not excluded by .gitignore'
+        `${devVarsRelName} exists on disk but is not excluded by .gitignore`
       );
     } else {
       addFinding(
         'warning',
         'GITIGNORE_MISSING_DEV_VARS',
-        '.gitignore does not exclude .dev.vars'
+        `.gitignore does not exclude ${devVarsRelName}`
       );
     }
   }
@@ -682,7 +980,7 @@ export function auditProject(projectDirInput, options = {}) {
       addFinding(
         'warning',
         'DEV_VARS_MISSING',
-        `Expected local secret keys (${expectedSecretKeys.join(', ')}) but .dev.vars is not present`,
+        `Expected local secret keys (${expectedSecretKeys.join(', ')}) but ${devVarsRelName} is not present`,
         { missingKeys: expectedSecretKeys }
       );
     } else {
@@ -691,19 +989,27 @@ export function auditProject(projectDirInput, options = {}) {
         addFinding(
           'warning',
           'MISSING_DEV_VARS_KEY',
-          `.dev.vars is missing expected secret keys: ${missingInDevVars.join(', ')}`,
+          `${devVarsRelName} is missing expected secret keys: ${missingInDevVars.join(', ')}`,
           { missingKeys: missingInDevVars }
         );
       }
     }
   }
 
-  return buildResult(projectDir, configPath, findings, strict, {
-    totalSourceBytes,
-    sourceFileCount: sourceFiles.size,
-    nodeBuiltins: usage.nodeBuiltins,
-    declaredBindingsCount: allDeclaredBindings.size,
-  });
+  return buildResult(
+    projectDir,
+    configPath,
+    findings,
+    strict,
+    {
+      totalSourceBytes,
+      sourceFileCount: sourceFiles.size,
+      nodeBuiltins: usage.nodeBuiltins,
+      declaredBindingsCount: allDeclaredBindings.size,
+      environments: envNames,
+    },
+    targetEnv
+  );
 }
 
 function formatBytes(bytes) {
@@ -712,7 +1018,7 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 }
 
-function buildResult(projectDir, configPath, findings, strict, stats = {}) {
+function buildResult(projectDir, configPath, findings, strict, stats = {}, env = null) {
   const errors = findings.filter((f) => f.severity === 'error');
   const warnings = findings.filter((f) => f.severity === 'warning');
   const ok = errors.length === 0 && (!strict || warnings.length === 0);
@@ -724,6 +1030,7 @@ function buildResult(projectDir, configPath, findings, strict, stats = {}) {
     exitCode,
     projectDir,
     configFile: configPath ? path.basename(configPath) : null,
+    env,
     summary: {
       errors: errors.length,
       warnings: warnings.length,

@@ -17,6 +17,7 @@ Options:
   --strict           Treat warnings as hard errors (exit 2)
   --json             Output structured JSON report
   --config <file>    Explicit Wrangler config file path
+  --env <name>       Audit a specific Wrangler named environment (env.<name>)
   -h, --help         Show this help message
   -v, --version      Print version
 
@@ -34,6 +35,7 @@ export function parseCliArgs(argv) {
     help: false,
     version: false,
     config: null,
+    env: null,
   };
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -55,6 +57,19 @@ export function parseCliArgs(argv) {
       i += 1;
     } else if (arg.startsWith('--config=')) {
       flags.config = arg.slice('--config='.length);
+    } else if (arg === '--env') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('-')) {
+        return { error: 'Option --env requires an environment name' };
+      }
+      flags.env = next;
+      i += 1;
+    } else if (arg.startsWith('--env=')) {
+      const val = arg.slice('--env='.length);
+      if (!val) {
+        return { error: 'Option --env requires an environment name' };
+      }
+      flags.env = val;
     } else if (arg.startsWith('-')) {
       return { error: `Unknown option: ${arg}` };
     } else {
@@ -67,8 +82,9 @@ export function parseCliArgs(argv) {
 
 function formatTextReport(report) {
   const lines = [];
+  const envLabel = report.env ? `, env.${report.env}` : '';
   const headerTarget = report.configFile
-    ? `${report.projectDir} (${report.configFile})`
+    ? `${report.projectDir} (${report.configFile}${envLabel})`
     : report.projectDir;
   lines.push(`cfdoctor preflight: ${headerTarget}`);
 
@@ -107,7 +123,11 @@ export async function runCli(argv, io = {}) {
   }
 
   if (flags.help || positional.length === 0) {
-    if (positional.length === 0 && !flags.help && (flags.json || flags.strict || flags.config)) {
+    if (
+      positional.length === 0 &&
+      !flags.help &&
+      (flags.json || flags.strict || flags.config || flags.env)
+    ) {
       // Allow `cfdoctor --json` to default to checking `.`
       positional.push('check', '.');
     } else {
@@ -126,6 +146,7 @@ export async function runCli(argv, io = {}) {
   const report = auditProject(projectDir, {
     strict: flags.strict,
     config: flags.config,
+    env: flags.env,
   });
 
   if (flags.json) {

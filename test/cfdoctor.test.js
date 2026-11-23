@@ -237,6 +237,214 @@ test('validates 5-field cron syntax and rejects invalid cron expressions with ex
   assert.equal(cronErrors.length, 2);
 });
 
+test('audits Wrangler named environments with inherited vs non-inherited fields, bind conflicts, and --env targeting', async (t) => {
+  const dir = makeTempProject(t);
+  writeProjectFiles(dir, {
+    '.gitignore': '.dev.vars\n.wrangler/\n',
+    'public/index.html': '<h1>Static</h1>\n',
+    'wrangler.toml': `
+      name = "multi-env-worker"
+      main = "src/index.js"
+      compatibility_date = "2025-02-01"
+      compatibility_flags = ["nodejs_compat"]
+
+      [assets]
+      directory = "./public"
+      binding = "ASSETS"
+
+      [[kv_namespaces]]
+      binding = "CACHE"
+      id = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+
+      [triggers]
+      crons = ["*/10 * * * *"]
+
+      [env.staging]
+      compatibility_flags = []
+
+      [env.staging.triggers]
+      crons = ["* * * *"]
+
+      [env.production]
+      compatibility_date = "2024-01-01"
+
+      [[env.production.kv_namespaces]]
+      binding = "CACHE"
+      id = "11223344556677889900aabbccddeeff"
+
+      [env.production.vars]
+      ASSETS = "conflicts-with-inherited-assets-binding"
+
+      [env.production.triggers]
+      crons = ["*/15 * * * *"]
+    `,
+    'src/index.js': `
+      import crypto from 'node:crypto';
+      export default {
+        async fetch(_req, env) {
+          const val = await env.CACHE.get('k');
+          const res = await env.ASSETS.fetch(_req);
+          return new Response(crypto.createHash('sha256').update(String(val)).digest('hex') + res.status);
+        }
+      };
+    `,
+  });
+
+  // 1. Whole-config audit checks all named environments without false-positiving on cross-scope binding reuse
+  const fullReport = auditProject(dir);
+  assert.equal(fullReport.exitCode, 2);
+
+  assert.ok(
+    fullReport.findings.some(
+      (f) => f.code === 'NODEJS_COMPAT_MISSING' && f.env === 'staging' && f.message.includes('[env.staging]')
+    ),
+    'expected [env.staging] NODEJS_COMPAT_MISSING when staging overrides compatibility_flags without nodejs_compat'
+  );
+  assert.ok(
+    fullReport.findings.some(
+      (f) => f.code === 'CRON_INVALID' && f.env === 'staging' && f.message.includes('[env.staging]')
+    ),
+    'expected [env.staging] CRON_INVALID for staging 4-field cron'
+  );
+  assert.ok(
+    fullReport.findings.some(
+      (f) => f.code === 'ENV_MISSING_BINDING' && f.env === 'staging' && f.message.includes('CACHE')
+    ),
+    'expected [env.staging] ENV_MISSING_BINDING because kv_namespaces is non-inheritable'
+  );
+  assert.ok(
+    !fullReport.findings.some(
+      (f) => f.code === 'ENV_MISSING_BINDING' && f.env === 'staging' && f.message.includes('ASSETS')
+    ),
+    'assets.binding is inherited into staging and must not be reported as missing'
+  );
+  assert.ok(
+    fullReport.findings.some(
+      (f) => f.code === 'COMPATIBILITY_DATE_STALE' && f.env === 'production'
+    ),
+    'expected [env.production] COMPATIBILITY_DATE_STALE'
+  );
+  assert.ok(
+    fullReport.findings.some(
+      (f) => f.code === 'DUPLICATE_BINDING' && f.env === 'production' && f.message.includes('ASSETS')
+    ),
+    'expected [env.production] DUPLICATE_BINDING conflict between inherited assets.binding and production vars.ASSETS'
+  );
+  assert.ok(
+    !fullReport.findings.some((f) => f.code === 'DUPLICATE_BINDING' && f.message.includes('CACHE')),
+    'reusing CACHE binding across top-level and production scopes must remain allowed'
+  );
+  assert.ok(
+    !fullReport.findings.some((f) => f.code === 'ENV_MISSING_BINDING' && f.env === 'production'),
+    'production explicitly declares CACHE so it must not be reported missing'
+  );
+
+  // 2. Targeted --env staging via CLI scopes findings to staging only
+  const stagingLogs = [];
+  const stagingCode = await runCli(['check', dir, '--env', 'staging', '--json'], {
+    stdout: (m) => stagingLogs.push(m),
+    stderr: (m) => stagingLogs.push(m),
+  });
+  assert.equal(stagingCode, 2);
+  const stagingReport = JSON.parse(stagingLogs.join('\n'));
+  assert.equal(stagingReport.env, 'staging');
+  assert.ok(stagingReport.findings.some((f) => f.code === 'CRON_INVALID'));
+  assert.ok(stagingReport.findings.some((f) => f.code === 'NODEJS_COMPAT_MISSING'));
+  assert.ok(stagingReport.findings.some((f) => f.code === 'ENV_MISSING_BINDING'));
+  assert.ok(
+    !stagingReport.findings.some((f) => f.env === 'production'),
+    'targeted --env staging must not include production findings'
+  );
+
+  // 3. Unknown --env reports ENV_NOT_FOUND
+  const missingEnvReport = auditProject(dir, { env: 'does-not-exist' });
+  assert.equal(missingEnvReport.exitCode, 2);
+  assert.ok(missingEnvReport.findings.some((f) => f.code === 'ENV_NOT_FOUND'));
+});
+
+test('validates Cloudflare cron expressions conservatively and respects env trigger overrides', (t) => {
+  for (const validExpr of [
+    '*/10 * * * *',
+    '0 6 * * MON-FRI',
+    '0 12 * * FRI-SUN',
+    '59 23 LW * *',
+    '0 0 L * *',
+    '0 12 ? * 2#1',
+    '0 12 ? * MON#1',
+    '0 12 ? * 6L',
+    '0 12 ? * FRIL',
+    '0 0 29 2 *',
+    '0 0 15W * *',
+  ]) {
+    assert.equal(validateCronExpression(validExpr).valid, true, `Expected valid cron: ${validExpr}`);
+  }
+
+  for (const invalidExpr of [
+    '* * * *',
+    '* * * * * *',
+    '60 * * * *',
+    '0 24 * * *',
+    '*/0 * * * *',
+    '? * * * *',
+    '0 ? * * *',
+    '0 0 1 ? *',
+    'L * * * *',
+    '0 12 ? * ?',
+    '0 0 31 2 *',
+    '0 0 31 4 *',
+    '0 12 ? * MON#6',
+    '0 12 ?,1 * *',
+  ]) {
+    assert.equal(validateCronExpression(invalidExpr).valid, false, `Expected invalid cron: ${invalidExpr}`);
+  }
+
+  // Named environment overriding top-level invalid cron with a valid cron passes under --env staging
+  const dir = makeTempProject(t);
+  writeProjectFiles(dir, {
+    '.gitignore': '.dev.vars\n.wrangler/\n',
+    'wrangler.jsonc': `{
+      "name": "cron-override-worker",
+      "main": "src/index.js",
+      "compatibility_date": "2025-02-01",
+      "triggers": {
+        "crons": ["0 0 31 2 *"]
+      },
+      "env": {
+        "staging": {
+          "triggers": {
+            "crons": ["0 12 ? * MON#1"]
+          }
+        }
+      }
+    }`,
+    'src/index.js': 'export default { scheduled() {} };\n',
+  });
+
+  const stagingOnly = auditProject(dir, { env: 'staging', strict: true });
+  assert.equal(stagingOnly.ok, true);
+  assert.equal(stagingOnly.exitCode, 0);
+
+  const wholeConfig = auditProject(dir);
+  assert.equal(wholeConfig.ok, false);
+  assert.ok(wholeConfig.findings.some((f) => f.code === 'CRON_INVALID' && !f.env));
+
+  // Malformed non-object triggers (null or array) is rejected cleanly
+  const badTriggersDir = makeTempProject(t);
+  writeProjectFiles(badTriggersDir, {
+    '.gitignore': '.dev.vars\n.wrangler/\n',
+    'wrangler.jsonc': `{
+      "name": "bad-triggers-shape",
+      "main": "src/index.js",
+      "compatibility_date": "2025-02-01",
+      "triggers": ["*/5 * * * *"]
+    }`,
+    'src/index.js': 'export default { fetch() { return new Response("ok"); } };\n',
+  });
+  const badTriggersReport = auditProject(badTriggersDir);
+  assert.equal(badTriggersReport.ok, false);
+  assert.ok(badTriggersReport.findings.some((f) => f.code === 'CRON_INVALID'));
+});
+
 test('rejects unignored .dev.vars with exit code 2 and never leaks secret values', async (t) => {
   const dir = makeTempProject(t);
   const secretCanary = 'ULTRA_SECRET_TOKEN_VALUE_847291';
